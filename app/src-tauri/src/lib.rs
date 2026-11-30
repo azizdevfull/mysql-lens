@@ -121,6 +121,10 @@ impl McpHost for AppMcpHost {
         let _ = self.app.state::<AppState>().history.add(entry);
         let _ = web::emit(&self.app, "mcp-activity", a);
     }
+
+    fn export_dir(&self) -> PathBuf {
+        self.app.path().download_dir().unwrap_or_else(|_| std::env::temp_dir()).join("MySQL Lens")
+    }
 }
 
 async fn mcp_status_of(s: &AppState) -> McpStatus {

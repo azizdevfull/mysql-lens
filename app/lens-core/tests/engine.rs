@@ -260,3 +260,22 @@ async fn data_import() {
 async fn kv(e: &Engine, id: &str) -> Vec<Vec<Value>> {
     e.query(id, Some(DB), "SELECT * FROM lens_kv ORDER BY id").await.unwrap()[0].rows.clone()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ai_export_is_read_only_and_cleans_up() {
+    let (e, id) = engine().await;
+    e.query(&id, Some(DB), "DROP TABLE IF EXISTS lens_aiexp; CREATE TABLE lens_aiexp (id INT PRIMARY KEY); INSERT INTO lens_aiexp VALUES (1), (2), (3)").await.unwrap();
+    let dir = std::env::temp_dir().join(format!("lens-aiexp-{}", uuid_like()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = dir.join("ok.csv");
+    let n = e.export_ai(&id, Some(DB), "SELECT * FROM lens_aiexp", lens_core::export::Format::Csv, &ok, "lens_aiexp", "aiexp-1").await.unwrap();
+    assert_eq!(n, 3);
+    assert!(std::fs::read_to_string(&ok).unwrap().ends_with("1\n2\n3\n"));
+    let bad = dir.join("bad.csv");
+    assert!(e.export_ai(&id, Some(DB), "INSERT INTO lens_aiexp VALUES (4)", lens_core::export::Format::Csv, &bad, "lens_aiexp", "aiexp-2").await.is_err());
+    assert!(!bad.exists());
+    let count = e.query(&id, Some(DB), "SELECT COUNT(*) FROM lens_aiexp").await.unwrap();
+    assert_eq!(count[0].rows[0][0], json!(3));
+    e.query(&id, Some(DB), "DROP TABLE lens_aiexp").await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

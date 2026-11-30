@@ -58,6 +58,7 @@ export function useMcpEvents() {
       backend.onMcpActivity((a) => {
         useMcp.setState((s) => ({ activity: [{ ...a, at: Date.now() }, ...s.activity].slice(0, 50) }));
         if (a.tool === 'execute' && a.ok) toast.success(`${a.client} changed data on ${a.connName}`, { description: a.sql.slice(0, 140) });
+        if (a.tool === 'export' && a.ok) toast.success(`${a.client} exported data from ${a.connName}`, { description: a.sql.slice(0, 140) });
       }),
     ]).then((fns) => {
       if (live) off = fns;
@@ -245,6 +246,11 @@ export function McpDialog() {
               <label className="space-y-1">
                 <span className="text-xs font-medium">Query time limit (s)</span>
                 <Input type="number" min={1} max={3600} value={draft.timeoutSecs} onChange={(e) => setDraft({ ...draft, timeoutSecs: Math.max(1, Number(e.target.value) || 30) })} />
+              </label>
+              <label className="col-span-3 space-y-1">
+                <span className="text-xs font-medium">Export folder</span>
+                <Input placeholder="Downloads\MySQL Lens" value={draft.exportDir} onChange={(e) => setDraft({ ...draft, exportDir: e.target.value })} />
+                <span className="block text-[11.5px] text-muted-foreground">The export tool saves full results (no row limit) here as CSV, Excel, JSON, SQL or Markdown. Existing files are never overwritten.</span>
               </label>
             </section>
 

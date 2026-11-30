@@ -203,7 +203,7 @@ function storeSnippets(list: Snippet[]) {
 let snippets: Snippet[] = loadSnippets();
 
 /** The demo has no MCP server; its settings live for the page only. */
-let mcpSettings: McpSettings = { enabled: false, port: 7421, token: 'demo-token-0000000000000000000000000000000000000000000000000000', access: { local: 'read' }, maxRows: 200, timeoutSecs: 30 };
+let mcpSettings: McpSettings = { enabled: false, port: 7421, token: 'demo-token-0000000000000000000000000000000000000000000000000000', access: { local: 'read' }, maxRows: 200, timeoutSecs: 30, exportDir: '' };
 
 function hexToBase64(hex: string): string {
   const body = hex.replace(/^0x/i, '');

@@ -728,6 +728,29 @@ impl Engine {
         crate::export::export_query(&mut conn, &sql, crate::export::Format::parse(format)?, path, table, progress).await
     }
 
+    /// Exports a query for an AI assistant (MCP) inside `START TRANSACTION READ ONLY`,
+    /// stoppable with `cancel(run_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_ai(&self, id: &str, db: Option<&str>, sql: &str, format: crate::export::Format, path: &std::path::Path, table: &str, run_id: &str) -> Result<u64> {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _guard = RunGuard { running: &self.running, run_id: Some(run_id.to_string()) };
+        self.running.lock().unwrap().insert(run_id.to_string(), Running { conn_id: id.to_string(), thread_id: 0, cancelled: cancelled.clone() });
+        let mut conn = self.conn(id, db).await?;
+        if let Some(r) = self.running.lock().unwrap().get_mut(run_id) {
+            r.thread_id = conn.id();
+        }
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(msg("Export cancelled."));
+        }
+        conn.query_drop("START TRANSACTION READ ONLY").await?;
+        let out = crate::export::export_query(&mut conn, sql, format, path, table, |_| !cancelled.load(std::sync::atomic::Ordering::SeqCst)).await;
+        let _ = conn.query_drop("ROLLBACK").await;
+        if out.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        out
+    }
+
     pub async fn dump(&self, id: &str, o: &crate::dump::DumpOptions, path: &std::path::Path, progress: impl FnMut(&str, usize, usize, u64) -> bool) -> Result<crate::dump::DumpResult> {
         let c = self.config(id)?;
         let (opts, _tunnel) = self.build(&c, None).await?;

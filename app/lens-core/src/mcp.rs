@@ -24,6 +24,7 @@ use crate::engine::Engine;
 use crate::error::{msg, Result};
 use crate::splitter::split_sql;
 use crate::types::{Connection, ResultSet};
+use crate::export::Format;
 use crate::value::qid;
 
 /// Protocol versions this server speaks, newest first.
@@ -60,6 +61,9 @@ pub struct McpSettings {
     pub max_rows: usize,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// Folder the export tool writes to; empty means the host's default.
+    #[serde(default)]
+    pub export_dir: String,
 }
 
 fn default_port() -> u16 {
@@ -74,7 +78,7 @@ fn default_timeout() -> u64 {
 
 impl Default for McpSettings {
     fn default() -> Self {
-        Self { enabled: false, port: default_port(), token: new_token(), access: HashMap::new(), max_rows: default_rows(), timeout_secs: default_timeout() }
+        Self { enabled: false, port: default_port(), token: new_token(), access: HashMap::new(), max_rows: default_rows(), timeout_secs: default_timeout(), export_dir: String::new() }
     }
 }
 
@@ -147,6 +151,10 @@ pub trait McpHost: Send + Sync {
     /// True when the user allowed the write.
     async fn approve(&self, request: Approval) -> bool;
     fn activity(&self, activity: &Activity, results: &[ResultSet]);
+    /// Where exports go when the settings name no folder.
+    fn export_dir(&self) -> PathBuf {
+        std::env::temp_dir().join("MySQL Lens exports")
+    }
 }
 
 /* ----------------------------- read-only check ----------------------------- */
@@ -309,7 +317,7 @@ impl McpServer {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "mysql-lens", "title": "MySQL Lens", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Use list_connections first. Only connections the user enabled for AI are available. Read with `query`; change data with `execute` (the user approves each write in MySQL Lens). Prefer describe_table before writing SQL against a table."
+                    "instructions": "Use list_connections first. Only connections the user enabled for AI are available. Read with `query`; change data with `execute` (the user approves each write in MySQL Lens). Prefer describe_table before writing SQL against a table. Use `export` to save a full result (no row limit) to a CSV, TSV, JSON, SQL, Markdown or Excel file."
                 });
                 (Some(reply(Ok(result))), Some(sid))
             }
@@ -412,8 +420,71 @@ impl McpServer {
                 }
                 self.run(client, "execute", &c, db, statements, false, &s).await
             }
+            "export" => {
+                let (c, _) = self.connection(args, &s, Access::Read)?;
+                self.export(client, &c, args, &s).await
+            }
             _ => Err(ToolError(format!("Unknown tool: {tool}"))),
         }
+    }
+
+    /// Streams a read query or a whole table into a new file in the export folder.
+    async fn export(&self, client: &str, c: &Connection, args: &J, s: &McpSettings) -> ToolResult {
+        let format_name = args.get("format").and_then(J::as_str).unwrap_or("csv").to_ascii_lowercase();
+        let format = Format::parse(&format_name).map_err(|_| ToolError(format!("Unknown format `{format_name}`. Use csv, tsv, json, sql, markdown or xlsx.")))?;
+        let table = args.get("table").and_then(J::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let sql_arg = args.get("sql").and_then(J::as_str).map(str::trim).filter(|q| !q.is_empty()).map(str::to_string);
+        let (db, sql) = match (&sql_arg, &table) {
+            (Some(q), _) => {
+                if let Some(problem) = read_only_problem(q) {
+                    return Err(ToolError(problem));
+                }
+                (self.database(args, c).ok(), split_sql(q).remove(0).sql)
+            }
+            (None, Some(t)) => {
+                let db = self.database(args, c)?;
+                let sql = format!("SELECT * FROM {}.{}", qid(&db), qid(t));
+                (Some(db), sql)
+            }
+            (None, None) => return Err(ToolError("Pass `sql` (one read statement) or `table`.".into())),
+        };
+        let dir = if s.export_dir.trim().is_empty() { self.host.export_dir() } else { PathBuf::from(s.export_dir.trim()) };
+        std::fs::create_dir_all(&dir).map_err(|e| ToolError(format!("Could not create the export folder {} ({e}).", dir.display())))?;
+        let stem = args.get("fileName").and_then(J::as_str).map(safe_stem).filter(|n| !n.is_empty()).unwrap_or_else(|| safe_stem(table.as_deref().unwrap_or("export")));
+        let path = free_path(&dir, &stem, extension(format));
+        let sheet = table.clone().unwrap_or_else(|| stem.clone());
+
+        let run_id = format!("mcp-{}", uuid::Uuid::new_v4().simple());
+        let started = Instant::now();
+        let timeout = Duration::from_secs(s.timeout_secs.clamp(1, 3600));
+        let watchdog = self.watchdog(&run_id, timeout);
+        let res = self.engine.export_ai(&c.id, db.as_deref(), &sql, format, &path, &sheet, &run_id).await;
+        watchdog.abort();
+        let timed_out = started.elapsed() >= timeout;
+        let res = match res {
+            Ok(_) if timed_out => {
+                let _ = std::fs::remove_file(&path);
+                Err(timeout_note(timeout))
+            }
+            Ok(rows) => Ok(rows),
+            Err(_) if timed_out => Err(timeout_note(timeout)),
+            Err(e) => Err(e.to_string()),
+        };
+        let a = Activity { client: client.into(), tool: "export".into(), conn_id: c.id.clone(), conn_name: c.name.clone(), db, sql, ok: res.is_ok(), error: res.as_ref().err().cloned(), ms: started.elapsed().as_millis() as u64 };
+        self.host.activity(&a, &[]);
+        let rows = res.map_err(ToolError)?;
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Ok(json!({ "path": path.display().to_string(), "format": format_name, "rows": rows, "bytes": bytes }))
+    }
+
+    /// Cancels `run_id` once `timeout` has passed; abort the handle when the run ends.
+    fn watchdog(&self, run_id: &str, timeout: Duration) -> tokio::task::JoinHandle<()> {
+        let engine = self.engine.clone();
+        let rid = run_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let _ = engine.cancel(&rid).await;
+        })
     }
 
     /// Runs statements with the timeout and row limit, reports the activity, and
@@ -422,13 +493,8 @@ impl McpServer {
     async fn run(&self, client: &str, tool: &str, c: &Connection, db: Option<String>, statements: Vec<String>, read_only: bool, s: &McpSettings) -> ToolResult {
         let run_id = format!("mcp-{}", uuid::Uuid::new_v4().simple());
         let started = Instant::now();
-        let engine = self.engine.clone();
-        let rid = run_id.clone();
         let timeout = Duration::from_secs(s.timeout_secs.clamp(1, 3600));
-        let watchdog = tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            let _ = engine.cancel(&rid).await;
-        });
+        let watchdog = self.watchdog(&run_id, timeout);
         let res = self.engine.run_ai(&c.id, db.as_deref(), &statements, read_only, &run_id).await;
         watchdog.abort();
         let timed_out = started.elapsed() >= timeout;
@@ -444,7 +510,7 @@ impl McpServer {
         // A killed statement may still report success (SLEEP returns 1), so the
         // timeout itself decides: partial results are never passed on as complete.
         if timed_out {
-            let stop = format!("Stopped after the {}-second limit set in MySQL Lens. Make the query cheaper (filters, LIMIT, indexes) or ask the user to raise the limit.", timeout.as_secs());
+            let stop = timeout_note(timeout);
             match results.iter_mut().find(|r| r.kind == "error") {
                 Some(r) => r.error = Some(stop),
                 None => results.push(ResultSet { kind: "error".into(), sql: String::new(), columns: vec![], rows: vec![], total_rows: 0, affected_rows: None, error: Some(stop), ms: 0 }),
@@ -485,6 +551,47 @@ impl McpServer {
             .or_else(|| c.database.clone().filter(|d| !d.is_empty()))
             .ok_or_else(|| ToolError("This connection has no default database: pass `database` (see list_databases).".into()))
     }
+}
+
+fn timeout_note(timeout: Duration) -> String {
+    format!("Stopped after the {}-second limit set in MySQL Lens. Make the query cheaper (filters, LIMIT, indexes) or ask the user to raise the limit.", timeout.as_secs())
+}
+
+fn extension(f: Format) -> &'static str {
+    match f {
+        Format::Csv => "csv",
+        Format::Tsv => "tsv",
+        Format::Json => "json",
+        Format::Sql => "sql",
+        Format::Markdown => "md",
+        Format::Xlsx => "xlsx",
+    }
+}
+
+/// A file name without folders, extension or characters Windows rejects.
+fn safe_stem(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let base = match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && (Format::parse(&ext.to_ascii_lowercase()).is_ok() || ext.eq_ignore_ascii_case("md")) => stem,
+        _ => base,
+    };
+    let clean: String = base.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).take(100).collect();
+    let clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    let reserved = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
+    if reserved.contains(&clean.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase().as_str()) {
+        format!("_{clean}")
+    } else {
+        clean
+    }
+}
+
+/// `dir/stem.ext`, or `dir/stem (2).ext` … when that file exists, so nothing is overwritten.
+fn free_path(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    (2..).map(|n| dir.join(format!("{stem} ({n}).{ext}"))).find(|p| !p.exists()).unwrap_or(first)
 }
 
 fn str_arg(args: &J, name: &str) -> std::result::Result<String, ToolError> {
@@ -569,6 +676,24 @@ fn tools() -> J {
             "description": "Runs INSERT/UPDATE/DELETE/DDL statements. Only on connections the user made read-write for AI; the user sees the SQL in MySQL Lens and must approve it before it runs.",
             "inputSchema": { "type": "object", "properties": { "connection": conn, "database": db, "sql": { "type": "string", "description": "One or more statements separated by ;" } }, "required": ["connection", "sql"] },
             "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        },
+        {
+            "name": "export",
+            "title": "Export to a file",
+            "description": "Saves the full result of one read statement, or a whole table, to a new file on the user's computer (no row limit). The file goes to the export folder set in MySQL Lens and never overwrites an existing file; the result gives its path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": conn,
+                    "database": db,
+                    "sql": { "type": "string", "description": "One read statement (SELECT, SHOW, WITH … SELECT). Omit to export `table`." },
+                    "table": { "type": "string", "description": "Table to export whole when `sql` is omitted; also names the Excel sheet." },
+                    "format": { "type": "string", "enum": ["csv", "tsv", "json", "sql", "markdown", "xlsx"], "default": "csv" },
+                    "fileName": { "type": "string", "description": "File name without folder; the extension is added. Defaults to the table name or \"export\"." }
+                },
+                "required": ["connection"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false }
         }
     ])
 }
@@ -754,6 +879,32 @@ mod tests {
         store.save(&s2).unwrap();
         assert_eq!(store.load(), s2);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn export_file_names_are_safe() {
+        assert_eq!(safe_stem("orders"), "orders");
+        assert_eq!(safe_stem("../../etc/passwd"), "passwd");
+        assert_eq!(safe_stem("C:\\Windows\\report.csv"), "report");
+        assert_eq!(safe_stem("sales.xlsx"), "sales");
+        assert_eq!(safe_stem("notes.md"), "notes");
+        assert_eq!(safe_stem("v1.2"), "v1.2");
+        assert_eq!(safe_stem("a:b*c?"), "a_b_c_");
+        assert_eq!(safe_stem("CON"), "_CON");
+        assert_eq!(safe_stem("nul.backup"), "_nul.backup");
+        assert_eq!(safe_stem(" .. "), "");
+    }
+
+    #[test]
+    fn export_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("lens-mcp-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_path(&dir, "t", "csv"), dir.join("t.csv"));
+        std::fs::write(dir.join("t.csv"), "x").unwrap();
+        assert_eq!(free_path(&dir, "t", "csv"), dir.join("t (2).csv"));
+        std::fs::write(dir.join("t (2).csv"), "x").unwrap();
+        assert_eq!(free_path(&dir, "t", "csv"), dir.join("t (3).csv"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

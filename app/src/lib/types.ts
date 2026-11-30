@@ -230,6 +230,8 @@ export interface McpSettings {
   access: Record<string, McpAccess>;
   maxRows: number;
   timeoutSecs: number;
+  /** Folder for files the AI exports; empty means Downloads\MySQL Lens. */
+  exportDir: string;
 }
 
 export interface McpStatus {

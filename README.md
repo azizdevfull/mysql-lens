@@ -70,12 +70,13 @@ The Windows app can let AI assistants (Claude Code, Cursor, VS Code, Claude Desk
    claude mcp add --transport http mysql-lens http://127.0.0.1:7421/mcp --header "Authorization: Bearer <token from the app>"
    ```
 
-What the assistant can do: list connections, databases and tables, describe a table (columns, indexes, foreign keys), run read queries, and run changes.
+What the assistant can do: list connections, databases and tables, describe a table (columns, indexes, foreign keys), run read queries, export a full result or table to a file (CSV, TSV, JSON, SQL, Markdown or Excel), and run changes.
 
 How it is kept safe:
 
 - The server listens on `127.0.0.1` only and needs the token shown in the app.
 - Read queries run inside a read-only transaction, so MySQL itself refuses any change, and results are limited (200 rows and 30 seconds by default).
+- Exports run the same read-only check and transaction without the row limit, and are written as new files to the export folder set in the app (`Downloads\MySQL Lens` by default), never over an existing file.
 - Every change (`INSERT`, `UPDATE`, `DELETE`, DDL) opens a window in MySQL Lens showing the SQL; it runs only if you press **Allow**, and is rejected after 2 minutes without an answer.
 - Every request appears in the query history (`Ctrl+H`) marked with the assistant's name.
 
