@@ -1,3 +1,2 @@
-- Folders in the explorer: make one with the folder button, then drag connections onto it or right-click a connection → Move to folder. Right-click a folder to rename it, remove it or add a connection to it
-- Web access (Settings → Web access): use MySQL Lens from a browser while the app is running. Copy or open the sign-in link; turn on "Other devices" to reach it from a phone or another computer on the same network
-- In the browser, exports and dumps download as files and imports upload the file you pick; AI approval requests show up there too
+- AI access (MCP): new export tool. The assistant can save the full result of a read query, or a whole table, as CSV, TSV, JSON, SQL, Markdown or Excel, with no row limit
+- Exports run in a read-only transaction, go to the export folder set in AI access (MCP) (Downloads\MySQL Lens by default) and never overwrite an existing file

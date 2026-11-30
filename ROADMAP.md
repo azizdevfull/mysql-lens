@@ -114,6 +114,10 @@ Holat belgilari: ⬜ rejada · 🟡 jarayonda · ✅ tayyor.
 - ✅ Explorer papkalari: ulanishlarni papkalarga guruhlash (`folder` maydoni `connections.json` va eksport faylida). Yangi papka tugmasi, sudrab tashlash, "Move to folder" menyusi, papkani qayta nomlash/olib tashlash. Ko'chirish ulanishni uzmaydi.
 - ✅ Web access: Settings → Web access'da ilova ichidagi HTTP serverni yoqish (standart `127.0.0.1:7431`, "Other devices" bilan butun tarmoqqa). Token bilan kirish (HttpOnly cookie), `x-lens` sarlavhasi va Origin tekshiruvi, fayllar faqat yuklash/yuklab olish orqali. Progress va AI tasdiqlari brauzerga SSE orqali keladi.
 
+## Tayyor bo'lganlar (0.10.0)
+
+- ✅ MCP `export` asbobi: bitta read so'rov yoki butun jadvalni CSV/TSV/JSON/SQL/Markdown/Excel faylga to'liq (qator limitisiz) yozadi. `START TRANSACTION READ ONLY` ichida, vaqt limiti bilan; fayl faqat sozlamadagi export papkasiga (standart `Downloads\MySQL Lens`) yangi nom bilan yoziladi, mavjud fayl ustiga yozilmaydi. Eksportlar activity va history'da ko'rinadi.
+
 ## Keyinroq (g'oyalar)
 
 - ER diagrammani PNG/SVG sifatida eksport qilish, joylashuvni saqlab qolish
