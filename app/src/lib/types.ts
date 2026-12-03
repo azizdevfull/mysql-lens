@@ -249,6 +249,8 @@ export interface McpApproval {
   connName: string;
   db: string | null;
   statements: string[];
+  /** What the request does beyond the SQL shown, such as the file an import reads. */
+  note: string | null;
 }
 
 export interface McpActivity {

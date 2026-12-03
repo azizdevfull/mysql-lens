@@ -24,6 +24,7 @@ use crate::engine::Engine;
 use crate::error::{msg, Result};
 use crate::splitter::split_sql;
 use crate::types::{Connection, ResultSet};
+use crate::data_import::{self, ImportPlan, Mapping, NewColumn, SourceOptions};
 use crate::export::Format;
 use crate::value::qid;
 
@@ -128,6 +129,8 @@ pub struct Approval {
     pub conn_name: String,
     pub db: Option<String>,
     pub statements: Vec<String>,
+    /// What the request does beyond the SQL shown, such as the file an import reads.
+    pub note: Option<String>,
 }
 
 /// What the AI did, for the history and the activity list.
@@ -317,7 +320,7 @@ impl McpServer {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "mysql-lens", "title": "MySQL Lens", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Use list_connections first. Only connections the user enabled for AI are available. Read with `query`; change data with `execute` (the user approves each write in MySQL Lens). Prefer describe_table before writing SQL against a table. Use `export` to save a full result (no row limit) to a CSV, TSV, JSON, SQL, Markdown or Excel file."
+                    "instructions": "Use list_connections first. Only connections the user enabled for AI are available. Read with `query`; change data with `execute` (the user approves each write in MySQL Lens). Prefer describe_table before writing SQL against a table. A connection can hold several databases: call list_databases to see them all, defaultDatabase is only the one used when none is given. Use `export` to save a full result (no row limit) to a CSV, TSV, JSON, SQL, Markdown or Excel file, and `import` to load a CSV, JSON, Excel or .sql file (the user approves it like any write)."
                 });
                 (Some(reply(Ok(result))), Some(sid))
             }
@@ -364,7 +367,7 @@ impl McpServer {
                         })
                     })
                     .collect();
-                Ok(json!({ "connections": list }))
+                Ok(json!({ "connections": list, "note": "Call list_databases to see every database on a connection." }))
             }
             "list_databases" => {
                 let (c, _) = self.connection(args, &s, Access::Read)?;
@@ -402,17 +405,14 @@ impl McpServer {
                 self.run(client, "query", &c, db, vec![split_sql(&sql).remove(0).sql], true, &s).await
             }
             "execute" => {
-                let (c, access) = self.connection(args, &s, Access::Read)?;
-                if access != Access::Write || c.read_only == Some(true) {
-                    return Err(ToolError(format!("Connection “{}” is read-only for AI. The user can allow writes in MySQL Lens → AI access (MCP).", c.name)));
-                }
+                let c = self.writable(args, &s)?;
                 let db = self.database(args, &c).ok();
                 let sql = str_arg(args, "sql")?;
                 let statements: Vec<String> = split_sql(&sql).into_iter().map(|s| s.sql).collect();
                 if statements.is_empty() {
                     return Err(ToolError("No SQL statement given.".into()));
                 }
-                let request = Approval { id: uuid::Uuid::new_v4().to_string(), client: client.to_string(), conn_id: c.id.clone(), conn_name: c.name.clone(), db: db.clone(), statements: statements.clone() };
+                let request = Approval { id: uuid::Uuid::new_v4().to_string(), client: client.to_string(), conn_id: c.id.clone(), conn_name: c.name.clone(), db: db.clone(), statements: statements.clone(), note: None };
                 if !self.host.approve(request).await {
                     let a = Activity { client: client.into(), tool: "execute".into(), conn_id: c.id.clone(), conn_name: c.name.clone(), db, sql: crate::history::join_statements(&statements), ok: false, error: Some("Rejected by the user".into()), ms: 0 };
                     self.host.activity(&a, &[]);
@@ -423,6 +423,10 @@ impl McpServer {
             "export" => {
                 let (c, _) = self.connection(args, &s, Access::Read)?;
                 self.export(client, &c, args, &s).await
+            }
+            "import" => {
+                let c = self.writable(args, &s)?;
+                self.import(client, &c, args, &s).await
             }
             _ => Err(ToolError(format!("Unknown tool: {tool}"))),
         }
@@ -448,7 +452,7 @@ impl McpServer {
             }
             (None, None) => return Err(ToolError("Pass `sql` (one read statement) or `table`.".into())),
         };
-        let dir = if s.export_dir.trim().is_empty() { self.host.export_dir() } else { PathBuf::from(s.export_dir.trim()) };
+        let dir = self.export_dir(s);
         std::fs::create_dir_all(&dir).map_err(|e| ToolError(format!("Could not create the export folder {} ({e}).", dir.display())))?;
         let stem = args.get("fileName").and_then(J::as_str).map(safe_stem).filter(|n| !n.is_empty()).unwrap_or_else(|| safe_stem(table.as_deref().unwrap_or("export")));
         let path = free_path(&dir, &stem, extension(format));
@@ -475,6 +479,115 @@ impl McpServer {
         let rows = res.map_err(ToolError)?;
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         Ok(json!({ "path": path.display().to_string(), "format": format_name, "rows": rows, "bytes": bytes }))
+    }
+
+    /// Loads a CSV/JSON/Excel file into a table, or runs a .sql file, after the user approves.
+    async fn import(&self, client: &str, c: &Connection, args: &J, s: &McpSettings) -> ToolResult {
+        let path = self.import_path(&str_arg(args, "file")?, s)?;
+        let shown = path.display().to_string();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let kind = import_kind(&path).ok_or_else(|| ToolError("Import reads .csv, .tsv, .txt, .json, .jsonl, .ndjson, .xlsx, .xlsm, .xls, .ods, .sql or .sql.gz files.".into()))?;
+        let db = self.database(args, c).ok();
+        let started = Instant::now();
+        let (statements, note) = if kind == "sql" {
+            let (first, more) = sql_file_head(&path).map_err(|e| ToolError(e.to_string()))?;
+            let note = format!("Runs the SQL file {shown} ({}){}. It stops at the first error; statements that already ran are not rolled back.", human_size(size), if more { ", first statements shown" } else { "" });
+            (first, note)
+        } else {
+            let db = db.clone().ok_or_else(|| ToolError("Pass `database` for a data import (see list_databases).".into()))?;
+            let table = str_arg(args, "table")?;
+            let (plan, options, rows) = self.import_plan(c, &db, &table, &path, args).await?;
+            let mut statements = Vec::new();
+            if plan.create_table {
+                let defs = plan.new_columns.iter().map(|n| format!("  {} {}", qid(&n.name), n.col_type)).collect::<Vec<_>>().join(",\n");
+                statements.push(format!("CREATE TABLE {}.{} (\n{defs}\n)", qid(&db), qid(&table)));
+            }
+            let verb = match plan.mode.as_str() {
+                "replace" => "REPLACE",
+                "ignore" => "INSERT IGNORE",
+                _ => "INSERT",
+            };
+            let cols: Vec<String> = if plan.create_table { plan.new_columns.iter().map(|n| qid(&n.name)).collect() } else { plan.mapping.iter().filter(|m| m.source >= 0).map(|m| qid(&m.column)).collect() };
+            statements.push(format!("{verb} INTO {}.{} ({}) VALUES …", qid(&db), qid(&table), cols.join(", ")));
+            let count = rows.map(|n| format!("{n} rows")).unwrap_or_else(|| human_size(size));
+            let note = format!("Imports {shown} ({count}) in one transaction: if any row fails, nothing is saved{}.", if plan.create_table { " and the new table is dropped" } else { "" });
+            return self.approve_and_import(client, c, Some(db), statements, note, ImportJob::Data { path, options, plan }, started).await;
+        };
+        self.approve_and_import(client, c, db, statements, note, ImportJob::Sql { path }, started).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn approve_and_import(&self, client: &str, c: &Connection, db: Option<String>, statements: Vec<String>, note: String, job: ImportJob, started: Instant) -> ToolResult {
+        let sql = format!("-- {note}\n{}", crate::history::join_statements(&statements));
+        let request = Approval { id: uuid::Uuid::new_v4().to_string(), client: client.to_string(), conn_id: c.id.clone(), conn_name: c.name.clone(), db: db.clone(), statements, note: Some(note) };
+        if !self.host.approve(request).await {
+            let a = Activity { client: client.into(), tool: "import".into(), conn_id: c.id.clone(), conn_name: c.name.clone(), db, sql, ok: false, error: Some("Rejected by the user".into()), ms: 0 };
+            self.host.activity(&a, &[]);
+            return Err(ToolError("The user rejected this import in MySQL Lens. Do not retry it unchanged; ask the user what to do instead.".into()));
+        }
+        let res = match &job {
+            ImportJob::Data { path, options, plan } => self.engine.import_data(&c.id, db.as_deref().unwrap_or_default(), path, options, plan, |_| true).await.map(|rows| json!({ "rowsImported": rows, "table": plan.table, "createdTable": plan.create_table })),
+            ImportJob::Sql { path } => self.engine.import_sql(&c.id, db.as_deref(), path, false, |_, _, _| true).await.map(|r| json!({ "statementsRun": r.statements })),
+        };
+        let a = Activity { client: client.into(), tool: "import".into(), conn_id: c.id.clone(), conn_name: c.name.clone(), db, sql, ok: res.is_ok(), error: res.as_ref().err().map(|e| e.to_string()), ms: started.elapsed().as_millis() as u64 };
+        self.host.activity(&a, &[]);
+        Ok(res?)
+    }
+
+    /// The target table's columns matched to the file's by name, or a new table typed from the file.
+    async fn import_plan(&self, c: &Connection, db: &str, table: &str, path: &std::path::Path, args: &J) -> std::result::Result<(ImportPlan, SourceOptions, Option<u64>), ToolError> {
+        let mut options = data_import::detect(path)?;
+        if let Some(h) = args.get("header").and_then(J::as_bool) {
+            options.header = h;
+        }
+        if let Some(d) = args.get("delimiter").and_then(J::as_str).filter(|d| !d.is_empty()) {
+            options.delimiter = d.to_string();
+        }
+        options.sheet = args.get("sheet").and_then(J::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let preview = data_import::preview(path, Some(options.clone()))?;
+        if preview.source_columns.is_empty() {
+            return Err(ToolError("The file has no columns to import.".into()));
+        }
+        let mode = args.get("mode").and_then(J::as_str).unwrap_or("insert").to_ascii_lowercase();
+        if !matches!(mode.as_str(), "insert" | "ignore" | "replace") {
+            return Err(ToolError(format!("Unknown mode `{mode}`. Use insert, ignore or replace.")));
+        }
+        let existing = self.engine.columns(&c.id, db, table).await?;
+        let mut plan = ImportPlan { create_table: existing.is_empty(), table: table.to_string(), new_columns: vec![], mapping: vec![], mode, truncate_first: false, empty_as_null: true, batch_size: 500 };
+        if plan.create_table {
+            plan.new_columns = new_columns(&preview.source_columns, &preview.inferred_types);
+        } else {
+            plan.mapping = existing
+                .iter()
+                .map(|col| Mapping { column: col.name.clone(), source: preview.source_columns.iter().position(|s| s.trim().eq_ignore_ascii_case(&col.name)).map(|i| i as i64).unwrap_or(-1) })
+                .collect();
+            if plan.mapping.iter().all(|m| m.source < 0) {
+                return Err(ToolError(format!(
+                    "No file column matches a column of `{db}`.`{table}`. File columns: {}. Table columns: {}. Rename the file's header row or import into a new table.",
+                    preview.source_columns.join(", "),
+                    existing.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+                )));
+            }
+        }
+        Ok((plan, preview.options, preview.row_count))
+    }
+
+    /// `file` as given when absolute, otherwise inside the export folder.
+    fn import_path(&self, file: &str, s: &McpSettings) -> std::result::Result<PathBuf, ToolError> {
+        let given = PathBuf::from(file.trim());
+        let path = if given.is_absolute() { given } else { self.export_dir(s).join(given) };
+        if !path.is_file() {
+            return Err(ToolError(format!("File {} was not found. Pass an absolute path, or a file name inside the export folder {}.", path.display(), self.export_dir(s).display())));
+        }
+        Ok(path)
+    }
+
+    fn export_dir(&self, s: &McpSettings) -> PathBuf {
+        if s.export_dir.trim().is_empty() {
+            self.host.export_dir()
+        } else {
+            PathBuf::from(s.export_dir.trim())
+        }
     }
 
     /// Cancels `run_id` once `timeout` has passed; abort the handle when the run ends.
@@ -542,6 +655,15 @@ impl McpServer {
         Ok((c, access))
     }
 
+    /// The connection named in `args`, if the user let AI change data on it.
+    fn writable(&self, args: &J, s: &McpSettings) -> std::result::Result<Connection, ToolError> {
+        let (c, access) = self.connection(args, s, Access::Read)?;
+        if access != Access::Write || c.read_only == Some(true) {
+            return Err(ToolError(format!("Connection “{}” is read-only for AI. The user can allow writes in MySQL Lens → AI access (MCP).", c.name)));
+        }
+        Ok(c)
+    }
+
     /// The `database` argument, or the connection's default database.
     fn database(&self, args: &J, c: &Connection) -> std::result::Result<String, ToolError> {
         args.get("database")
@@ -550,6 +672,73 @@ impl McpServer {
             .map(str::to_string)
             .or_else(|| c.database.clone().filter(|d| !d.is_empty()))
             .ok_or_else(|| ToolError("This connection has no default database: pass `database` (see list_databases).".into()))
+    }
+}
+
+enum ImportJob {
+    Data { path: PathBuf, options: SourceOptions, plan: ImportPlan },
+    Sql { path: PathBuf },
+}
+
+/// "sql" or "data" from the file name, None for files import cannot read.
+fn import_kind(path: &std::path::Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.ends_with(".sql") || name.ends_with(".sql.gz") {
+        return Some("sql");
+    }
+    let ext = name.rsplit_once('.')?.1;
+    ["csv", "tsv", "txt", "json", "jsonl", "ndjson", "xlsx", "xlsm", "xls", "ods"].contains(&ext).then_some("data")
+}
+
+/// Up to 20 statements from the start of a .sql / .sql.gz file, and whether more follow.
+fn sql_file_head(path: &std::path::Path) -> Result<(Vec<String>, bool)> {
+    use std::io::Read;
+    const HEAD: u64 = 256 * 1024;
+    let file = std::fs::File::open(path)?;
+    let gz = path.to_string_lossy().to_ascii_lowercase().ends_with(".gz");
+    let reader: Box<dyn Read> = if gz { Box::new(flate2::read::GzDecoder::new(file)) } else { Box::new(file) };
+    let mut bytes = Vec::new();
+    reader.take(HEAD + 1).read_to_end(&mut bytes)?;
+    let cut = bytes.len() as u64 > HEAD;
+    bytes.truncate(HEAD as usize);
+    let text = String::from_utf8_lossy(&bytes);
+    let mut statements: Vec<String> = split_sql(text.trim_start_matches('\u{feff}')).into_iter().map(|s| s.sql).collect();
+    if cut {
+        statements.pop();
+    }
+    let more = cut || statements.len() > 20;
+    statements.truncate(20);
+    if statements.is_empty() {
+        return Err(msg("The file holds no SQL statements."));
+    }
+    Ok((statements, more))
+}
+
+/// Columns for a new table: the file's header names, made unique, typed from the data.
+fn new_columns(sources: &[String], types: &[String]) -> Vec<NewColumn> {
+    let mut seen = std::collections::HashSet::new();
+    sources
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            let base: String = raw.trim().chars().take(60).collect();
+            let base = if base.is_empty() { format!("column_{}", i + 1) } else { base };
+            let mut name = base.clone();
+            let mut n = 2;
+            while !seen.insert(name.to_ascii_lowercase()) {
+                name = format!("{base}_{n}");
+                n += 1;
+            }
+            NewColumn { name, col_type: types.get(i).cloned().unwrap_or_else(|| "TEXT".into()), source: i }
+        })
+        .collect()
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / (1 << 10) as f64),
+        b => format!("{b} bytes"),
     }
 }
 
@@ -694,6 +883,26 @@ fn tools() -> J {
                 "required": ["connection"]
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false }
+        },
+        {
+            "name": "import",
+            "title": "Import a file",
+            "description": "Loads a CSV/TSV, JSON/JSONL or Excel file into a table, or runs a .sql / .sql.gz file. Only on connections the user made read-write for AI; the user sees what will happen in MySQL Lens and must approve it. A data file is matched to the table's columns by header name; when the table does not exist it is created with types guessed from the data. A data import is one transaction (all rows or none); a .sql file stops at the first error and keeps what already ran.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": conn,
+                    "database": db,
+                    "file": { "type": "string", "description": "Absolute path of the file, or a file name inside the export folder (where `export` writes)." },
+                    "table": { "type": "string", "description": "Target table for CSV, JSON or Excel files. Not used for .sql files." },
+                    "mode": { "type": "string", "enum": ["insert", "ignore", "replace"], "default": "insert", "description": "ignore skips rows whose key already exists; replace overwrites them." },
+                    "header": { "type": "boolean", "description": "CSV only: whether the first row holds column names. Detected when omitted." },
+                    "delimiter": { "type": "string", "description": "CSV only: , ; | or a tab. Detected when omitted." },
+                    "sheet": { "type": "string", "description": "Excel only: sheet name. Defaults to the first sheet." }
+                },
+                "required": ["connection", "file"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false }
         }
     ])
 }
@@ -893,6 +1102,42 @@ mod tests {
         assert_eq!(safe_stem("CON"), "_CON");
         assert_eq!(safe_stem("nul.backup"), "_nul.backup");
         assert_eq!(safe_stem(" .. "), "");
+    }
+
+    #[test]
+    fn import_kinds_and_columns() {
+        use std::path::Path;
+        assert_eq!(import_kind(Path::new("/x/dump.SQL")), Some("sql"));
+        assert_eq!(import_kind(Path::new("/x/dump.sql.gz")), Some("sql"));
+        assert_eq!(import_kind(Path::new("/x/a.csv")), Some("data"));
+        assert_eq!(import_kind(Path::new("/x/a.xlsx")), Some("data"));
+        assert_eq!(import_kind(Path::new("/x/id_rsa")), None);
+        assert_eq!(import_kind(Path::new("/x/a.exe")), None);
+        let cols = new_columns(&["id".into(), "".into(), "ID".into(), " name ".into()], &["INT".into(), "TEXT".into(), "INT".into()]);
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "column_2", "ID_2", "name"]);
+        assert_eq!(cols[3].col_type, "TEXT");
+        assert_eq!(cols[2].source, 2);
+    }
+
+    #[test]
+    fn sql_file_head_shows_first_statements() {
+        let dir = std::env::temp_dir().join(format!("lens-mcp-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("a.sql");
+        std::fs::write(&small, "\u{feff}CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);").unwrap();
+        let (st, more) = sql_file_head(&small).unwrap();
+        assert_eq!(st.len(), 2);
+        assert!(!more);
+        let big = dir.join("b.sql");
+        std::fs::write(&big, "INSERT INTO t VALUES (1);\n".repeat(30)).unwrap();
+        let (st, more) = sql_file_head(&big).unwrap();
+        assert_eq!(st.len(), 20);
+        assert!(more);
+        let empty = dir.join("c.sql");
+        std::fs::write(&empty, "-- nothing\n").unwrap();
+        assert!(sql_file_head(&empty).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -58,6 +58,7 @@ export function useMcpEvents() {
       backend.onMcpActivity((a) => {
         useMcp.setState((s) => ({ activity: [{ ...a, at: Date.now() }, ...s.activity].slice(0, 50) }));
         if (a.tool === 'execute' && a.ok) toast.success(`${a.client} changed data on ${a.connName}`, { description: a.sql.slice(0, 140) });
+        if (a.tool === 'import' && a.ok) toast.success(`${a.client} imported data into ${a.connName}`, { description: a.sql.split('\n')[0].replace(/^-- /, '').slice(0, 140) });
         if (a.tool === 'export' && a.ok) toast.success(`${a.client} exported data from ${a.connName}`, { description: a.sql.slice(0, 140) });
       }),
     ]).then((fns) => {
@@ -375,6 +376,7 @@ export function McpApprovalDialog() {
                 {queue.length > 1 && <span>· {queue.length - 1} more waiting</span>}
               </DialogDescription>
             </DialogHeader>
+            {current.note && <p className="mx-5 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs break-all">{current.note}</p>}
             <pre className={cn('mx-5 max-h-[45vh] overflow-auto rounded-lg border bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap', prod && 'border-destructive/50')}>{current.statements.map((s) => `${s.trim()};`).join('\n\n')}</pre>
             <DialogFooter>
               <span className="mr-auto text-xs text-muted-foreground tabular-nums">Rejected automatically in {left}s</span>
