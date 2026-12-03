@@ -1,2 +1,3 @@
-- AI access (MCP): new export tool. The assistant can save the full result of a read query, or a whole table, as CSV, TSV, JSON, SQL, Markdown or Excel, with no row limit
-- Exports run in a read-only transaction, go to the export folder set in AI access (MCP) (Downloads\MySQL Lens by default) and never overwrite an existing file
+- AI access (MCP): new import tool. The assistant can load a CSV, JSON or Excel file into a table (created from the file when it does not exist) or run a .sql / .sql.gz file
+- Every import waits for your approval: the window shows the file, the target table and what will happen. CSV, JSON and Excel imports save all rows or none
+- AI assistants are now told to list every database on a connection, not only the default one
