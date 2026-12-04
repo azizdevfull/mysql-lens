@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { create } from 'zustand';
 import { toast } from 'sonner';
-import { AlertTriangle, Bot, CheckCircle2, ChevronRight, Copy, ExternalLink, Eye, EyeOff, Globe, LogOut, RefreshCw, Settings, Wifi } from 'lucide-react';
+import { AlertTriangle, AppWindow, Bot, CheckCircle2, ChevronRight, Copy, ExternalLink, Eye, EyeOff, Globe, LogOut, RefreshCw, Settings, Wifi } from 'lucide-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { backend } from '@/lib/backend';
-import type { WebSettings, WebStatus } from '@/lib/types';
+import type { AppSettings, WebSettings, WebStatus } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -208,6 +208,41 @@ function WebAccess() {
   );
 }
 
+/** Closing the window hides it to the tray, so AI access and web access keep running. */
+function Background() {
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    void backend.appSettings().then(setSettings, () => undefined);
+  }, []);
+
+  const setRunInBackground = async (on: boolean) => {
+    if (!settings) return;
+    setSaving(true);
+    try {
+      setSettings(await backend.appSettingsSave({ ...settings, runInBackground: on }));
+      toast.success(on ? 'Closing the window now keeps MySQL Lens in the tray' : 'Closing the window now quits MySQL Lens');
+    } catch (e) {
+      toast.error('Could not save', { description: String(e) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!settings) return null;
+  return (
+    <section className="flex items-center gap-3 rounded-lg border p-3">
+      <AppWindow className="size-4 shrink-0 text-muted-foreground" />
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] font-medium">Run in the background</div>
+        <div className="text-xs text-muted-foreground">Closing the window keeps MySQL Lens in the tray, so AI access and web access keep working. Quit from the tray icon.</div>
+      </div>
+      <Switch checked={settings.runInBackground} onCheckedChange={(on) => void setRunInBackground(on)} disabled={saving} />
+    </section>
+  );
+}
+
 /** Shown in a browser: web access is managed by the desktop app. */
 function InBrowser() {
   return (
@@ -240,6 +275,7 @@ export function SettingsDialog() {
           <DialogDescription>Web access lets you use MySQL Lens from a browser while this app is running.</DialogDescription>
         </DialogHeader>
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          {open && backend.native && <Background />}
           <div>
             <h3 className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold">
               <Globe className="size-4 text-muted-foreground" /> Web access

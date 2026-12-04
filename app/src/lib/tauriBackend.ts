@@ -62,6 +62,8 @@ export const tauriBackend: Backend = {
   },
   webStatus: () => invoke('web_status'),
   webSave: (settings) => invoke('web_save', { settings }),
+  appSettings: () => invoke('app_settings_get'),
+  appSettingsSave: (settings) => invoke('app_settings_set', { settings }),
   cancelQuery: (runId) => invoke('cancel_query', { runId }),
   previewChanges: (_id, db, table, columns, changes) => invoke('preview_changes', { db, table, columns, changes }),
   applyChanges: (id, db, table, columns, changes) => invoke('apply_changes', { id, db, table, columns, changes }),

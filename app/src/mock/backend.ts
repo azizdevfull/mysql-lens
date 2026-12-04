@@ -1,4 +1,4 @@
-import type { Backend, Cell, Column, Connection, DbObjects, ForeignKey, HistoryEntry, McpSettings, ResultSet, RowChange, Snippet, TableMeta, WebSettings, WebStatus } from '@/lib/types';
+import type { AppSettings, Backend, Cell, Column, Connection, DbObjects, ForeignKey, HistoryEntry, McpSettings, ResultSet, RowChange, Snippet, TableMeta, WebSettings, WebStatus } from '@/lib/types';
 
 /* An in-memory fake server so the UI can be designed and tested without MySQL. */
 
@@ -226,6 +226,7 @@ function fakeDdl(table: string, columns: Column[]): string {
   return `CREATE TABLE \`${table}\` (\n${lines.join(',\n')}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`;
 }
 
+let appSettings: AppSettings = { runInBackground: false };
 let webSettings: WebSettings = { enabled: false, port: 7431, lan: false, token: 'demo'.padEnd(64, '0') };
 const webStatusOf = (): WebStatus => ({
   settings: webSettings,
@@ -331,6 +332,13 @@ export const mockBackend: Backend = {
   async webSave(s) {
     webSettings = { ...s, token: s.token.length < 32 ? `demo-${Date.now().toString(16)}`.padEnd(64, '0') : s.token };
     return webStatusOf();
+  },
+  async appSettings() {
+    return appSettings;
+  },
+  async appSettingsSave(s) {
+    appSettings = { ...s };
+    return appSettings;
   },
   async onMcpApproval() {
     return () => undefined;

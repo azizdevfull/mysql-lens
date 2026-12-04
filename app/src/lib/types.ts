@@ -176,6 +176,9 @@ export interface Backend {
   webStatus(): Promise<WebStatus | null>;
   /** Saves and applies web access settings; an empty token gets a new one. */
   webSave(settings: WebSettings): Promise<WebStatus>;
+  /** Desktop app settings; null where they cannot be changed (in a browser). */
+  appSettings(): Promise<AppSettings | null>;
+  appSettingsSave(settings: AppSettings): Promise<AppSettings>;
   /** Kills the statement running for `runId` and skips the rest. False if it already finished. */
   cancelQuery(runId: string): Promise<boolean>;
   previewChanges(id: string, db: string, table: string, columns: Column[], changes: RowChange[]): Promise<string[]>;
@@ -201,6 +204,11 @@ export interface Backend {
   exportConnections(): Promise<{ count: number; path: string } | null>;
   /** Asks for an export file and adds its connections. Null if cancelled. */
   importConnections(): Promise<{ added: number; skipped: number } | null>;
+}
+
+export interface AppSettings {
+  /** Closing the window hides it to the tray; AI access and web access keep running. */
+  runInBackground: boolean;
 }
 
 export interface WebSettings {

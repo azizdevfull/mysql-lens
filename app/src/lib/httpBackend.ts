@@ -141,6 +141,8 @@ export const httpBackend: Backend = {
   },
   webStatus: async () => null,
   webSave: () => Promise.reject('Web access is set up in the desktop app.'),
+  appSettings: async () => null,
+  appSettingsSave: () => Promise.reject('These settings are changed in the desktop app.'),
   cancelQuery: (runId) => invoke('cancel_query', { runId }),
   previewChanges: (_id, db, table, columns, changes) => invoke('preview_changes', { db, table, columns, changes }),
   applyChanges: (id, db, table, columns, changes) => invoke('apply_changes', { id, db, table, columns, changes }),

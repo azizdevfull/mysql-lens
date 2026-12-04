@@ -1,3 +1,4 @@
+mod background;
 mod web;
 
 use std::collections::HashMap;
@@ -92,9 +93,11 @@ impl McpHost for AppMcpHost {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = request.id.clone();
         self.approvals.lock().unwrap().insert(id.clone(), tx);
-        // The user is usually in their AI tool: bring the app forward so the request is seen.
+        // The user is usually in their AI tool: bring the app forward (out of the tray too)
+        // so the request is seen.
         if let Some(w) = self.app.get_webview_window("main") {
             let _ = w.unminimize();
+            let _ = w.show();
             let _ = w.set_focus();
             let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
         }
@@ -461,10 +464,14 @@ async fn import_data(app: tauri::AppHandle, s: State<'_, AppState>, id: String, 
 
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second launch only brings the running window forward (it may be in the tray).
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| background::show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
+        .on_window_event(background::on_window_event)
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             let engine = Arc::new(Engine::new(ConnStore::new(dir.join("connections.json")), Arc::new(KeychainSecrets)));
@@ -472,6 +479,7 @@ pub fn run() {
             let snippets = SnippetStore::new(dir.join("snippets.json"));
             let mcp = McpState { store: McpSettingsStore::new(dir.join("mcp.json")), running: tokio::sync::Mutex::new(None), error: std::sync::Mutex::new(None), approvals: Arc::new(std::sync::Mutex::new(HashMap::new())) };
             app.manage(web::WebState::new(&dir));
+            app.manage(background::Settings::load(dir.join("app.json")));
             app.manage(AppState { engine, mcp, history, snippets, session_path: dir.join("session.json") });
             // AI access and web access start with the app when they were left on.
             let handle = app.handle().clone();
@@ -496,6 +504,7 @@ pub fn run() {
                 .disable_drag_drop_handler()
                 .additional_browser_args(&args)
                 .build()?;
+            background::setup(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -542,7 +551,9 @@ pub fn run() {
             export_connections,
             import_connections,
             web::web_status,
-            web::web_save
+            web::web_save,
+            background::app_settings_get,
+            background::app_settings_set
         ])
         .run(tauri::generate_context!())
         .expect("error while running MySQL Lens");
