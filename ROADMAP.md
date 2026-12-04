@@ -123,6 +123,10 @@ Holat belgilari: ⬜ rejada · 🟡 jarayonda · ✅ tayyor.
 - ✅ MCP `import` asbobi: CSV/TSV, JSON/JSONL, Excel faylni jadvalga (yo'q bo'lsa fayldan turlar taxmin qilinib yaratiladi, ustunlar header nomi bo'yicha moslanadi) yoki `.sql`/`.sql.gz` faylni bajaradi. Faqat read-write ulanishlarda, har biri tasdiq oynasi bilan (fayl yo'li, qator soni, jadval yaratilishi ko'rsatiladi). Ma'lumot importi bitta transaction; `.sql` birinchi xatoda to'xtaydi. Fayl to'liq yo'l yoki export papkasidagi nom bilan beriladi.
 - ✅ MCP: `list_connections` va server instructions AI'ga hamma bazani `list_databases` bilan ko'rishni aytadi.
 
+## Tayyor bo'lganlar (0.12.0)
+
+- ✅ Fon rejimi: Settings'da yoqilsa oyna yopilganda dastur tray'da qoladi, MCP va web access ishlashda davom etadi. Tray menyusi: Open / Quit. AI tasdiq so'raganda oyna tray'dan chiqadi. Single-instance: qayta ishga tushirish mavjud oynani ochadi.
+
 ## Keyinroq (g'oyalar)
 
 - ER diagrammani PNG/SVG sifatida eksport qilish, joylashuvni saqlab qolish

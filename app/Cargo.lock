@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "lens-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "calamine",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "mysql-lens"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "keyring",

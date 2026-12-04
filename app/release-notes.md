@@ -1,3 +1,3 @@
-- AI access (MCP): new import tool. The assistant can load a CSV, JSON or Excel file into a table (created from the file when it does not exist) or run a .sql / .sql.gz file
-- Every import waits for your approval: the window shows the file, the target table and what will happen. CSV, JSON and Excel imports save all rows or none
-- AI assistants are now told to list every database on a connection, not only the default one
+- Run in the background: turn it on in Settings and closing the window keeps MySQL Lens in the system tray, so AI access (MCP) and web access keep working
+- Open or quit MySQL Lens from its tray icon. An AI write that needs your approval brings the window back from the tray
+- Starting MySQL Lens again while it runs now opens the running window instead of a second copy
