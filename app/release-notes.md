@@ -1,3 +1,3 @@
-- Run in the background: turn it on in Settings and closing the window keeps MySQL Lens in the system tray, so AI access (MCP) and web access keep working
-- Open or quit MySQL Lens from its tray icon. An AI write that needs your approval brings the window back from the tray
-- Starting MySQL Lens again while it runs now opens the running window instead of a second copy
+- Search in a table without writing SQL: type in the new search box above the data (Ctrl+F) and press Enter. It looks through the whole table, not only the loaded page
+- Search all columns or pick one, and choose Contains, Equals or Starts with. The search works together with a filter you already have
+- New Clear button removes the search, then the filter

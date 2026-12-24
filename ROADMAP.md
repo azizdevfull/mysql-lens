@@ -127,6 +127,10 @@ Holat belgilari: ⬜ rejada · 🟡 jarayonda · ✅ tayyor.
 
 - ✅ Fon rejimi: Settings'da yoqilsa oyna yopilganda dastur tray'da qoladi, MCP va web access ishlashda davom etadi. Tray menyusi: Open / Quit. AI tasdiq so'raganda oyna tray'dan chiqadi. Single-instance: qayta ishga tushirish mavjud oynani ochadi.
 
+## Tayyor bo'lganlar (0.13.0)
+
+- ✅ Jadval ichida qidiruv (`Ctrl+F`): SQL yozmasdan butun jadvaldan izlash. Hamma ustun yoki bittasi, Contains / Equals / Starts with. Shart SQL qatorida ko'rinadi, mavjud filtr ustiga qo'shiladi, "Clear" avval qidiruvni, keyin filtrni olib tashlaydi.
+
 ## Keyinroq (g'oyalar)
 
 - ER diagrammani PNG/SVG sifatida eksport qilish, joylashuvni saqlab qolish
