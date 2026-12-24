@@ -140,23 +140,48 @@ function lit(v: Cell): string {
   return `'${String(v).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
 }
 
-/** A tiny WHERE evaluator: a = 1, a LIKE '%x%', a > 2, a IS NULL, combined with AND. */
+/** Splits a condition on a top-level AND/OR, leaving strings and parentheses whole. */
+function splitTop(where: string, word: 'and' | 'or'): string[] {
+  const out: string[] = [];
+  const token = /'(?:[^'\\]|\\.|'')*'|[()]|\b(?:and|or)\b/gi;
+  let depth = 0;
+  let from = 0;
+  for (let m = token.exec(where); m; m = token.exec(where)) {
+    if (m[0] === '(') depth++;
+    else if (m[0] === ')') depth--;
+    else if (!depth && m[0].toLowerCase() === word) {
+      out.push(where.slice(from, m.index));
+      from = token.lastIndex;
+    }
+  }
+  out.push(where.slice(from));
+  return out.map((p) => p.trim());
+}
+
+/** A tiny WHERE evaluator: a = 1, a LIKE '%x%', a > 2, a IS NULL, combined with AND, OR and parentheses. */
 function matcher(cols: Column[], where: string): (r: Cell[]) => boolean {
   if (!where.trim()) return () => true;
-  const parts = where.split(/\s+and\s+/i).map((p) => p.trim());
-  const tests = parts.map((p) => {
+  const any = splitTop(where, 'or');
+  if (any.length > 1) {
+    const tests = any.map((p) => matcher(cols, p));
+    return (r) => tests.some((t) => t(r));
+  }
+  const parts = splitTop(where, 'and');
+  const tests = parts.map((part) => {
+    if (part.startsWith('(') && part.endsWith(')')) return matcher(cols, part.slice(1, -1));
+    const p = part.replace(/^convert\((.+?) using utf8mb4\)/i, '$1');
     const m = /^(?:\w+\.)?`?(\w+)`?\s*(=|!=|<>|>=|<=|>|<|like|is not|is)\s*(.+)$/i.exec(p);
     if (!m) throw new Error(`Unsupported filter in demo: ${p}`);
     const i = cols.findIndex((c) => c.name === m[1]);
     if (i < 0) throw new Error(`ER_BAD_FIELD_ERROR: Unknown column '${m[1]}' in 'where clause'`);
     const op = m[2].toLowerCase();
-    const raw = m[3].trim().replace(/^'(.*)'$/, '$1');
+    const raw = m[3].trim().replace(/^'(.*)'$/s, (_, body: string) => body.replace(/\\(.)/gs, '$1'));
     return (r: Cell[]) => {
       const v = r[i];
       if (op === 'is') return v === null;
       if (op === 'is not') return v !== null;
       if (v === null) return false;
-      if (op === 'like') return new RegExp('^' + raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$', 'i').test(String(v));
+      if (op === 'like') return new RegExp('^' + raw.replace(/\\?[\s\S]/g, (c) => (c === '%' ? '.*' : c === '_' ? '.' : c.slice(-1).replace(/[.*+?^${}()|[\]\\]/, '\\$&'))) + '$', 'is').test(String(v));
       const a = Number(v);
       const b = Number(raw);
       const num = !Number.isNaN(a) && !Number.isNaN(b);

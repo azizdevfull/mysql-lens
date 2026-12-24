@@ -13,6 +13,7 @@ irm https://raw.githubusercontent.com/azizdevfull/mysql-lens/main/install.ps1 | 
 ## Features
 
 - **Editable data grid.** Edit cells, add and delete rows, paste from Excel. Changes are shown as SQL and saved in one transaction.
+- **Table search.** `Ctrl+F` finds text in the whole table without writing SQL: all columns or one, contains, equals or starts with.
 - **Foreign key navigation.** Ctrl+click a foreign key value to open the row it points at; the row panel lists the tables that point back, with counts.
 - **ER diagram.** Tables, columns and relations of a database; drag, zoom, click a table to highlight its links.
 - **Manual commit mode.** Run statements in one transaction, then Commit or Rollback. The toolbar shows what is not committed yet.

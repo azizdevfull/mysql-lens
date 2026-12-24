@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { ArrowUpRight, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Filter, KeyRound, Lock, Maximize2, PanelRight, Play, Plus, RefreshCw, Search, Table2, Trash2, Undo2, Upload, Eye } from 'lucide-react';
+import { ArrowUpRight, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Filter, KeyRound, Lock, Maximize2, PanelRight, Play, Plus, RefreshCw, Search, Table2, Trash2, Undo2, Upload, Eye, X } from 'lucide-react';
 import { backend } from '@/lib/backend';
 import { useApp, type Tab } from '@/lib/store';
 import type { Cell, CellRef, Column, ForeignKey, Relations, RowChange, SortSpec } from '@/lib/types';
 import { buildTableQuery, parseTableQuery, sqlName } from '@/lib/tableQuery';
+import { andFilter, searchableColumns, searchCondition, type SearchMode, type TableSearch } from '@/lib/tableSearch';
 import { describeTarget, foreignKeyOf, incomingTarget, isBinaryColumn, isJsonColumn, outgoingTarget, sqlLiteral } from '@/lib/relations';
 import { cn, formatMs } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Badge, Kbd, Tooltip } from '@/components/ui/misc';
 import { ExportMenu } from '@/components/ExportMenu';
 import { openImportWizard } from '@/components/ImportWizard';
@@ -27,6 +29,14 @@ interface Data {
   ms: number;
   custom: boolean;
 }
+
+/** A search that is part of the current filter: `filter` is `base` plus the search condition. */
+interface AppliedSearch {
+  base: string;
+  filter: string;
+}
+
+const NO_SEARCH: TableSearch = { text: '', column: '', mode: 'contains' };
 
 export function TableView({ tab }: { tab: Tab }) {
   const { connId, db, table, isView } = tab as Required<Pick<Tab, 'connId' | 'db' | 'table'>> & Tab;
@@ -52,6 +62,12 @@ export function TableView({ tab }: { tab: Tab }) {
   const [review, setReview] = useState<string[] | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const [search, setSearch] = useState<TableSearch>(NO_SEARCH);
+  const [applied, setApplied] = useState<AppliedSearch | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  /** Only the latest load may change the view: a slow search must not replace a newer one. */
+  const loadSeq = useRef(0);
+
   const readOnly = !!conn?.readOnly || !!isView || !!data?.custom || !data?.keyColumns.length;
   const changeCount = deleted.size + inserted.length + [...edits.keys()].filter((r) => !deleted.has(r)).length;
 
@@ -73,21 +89,29 @@ export function TableView({ tab }: { tab: Tab }) {
   };
 
   const load = useCallback(
-    async (next = state) => {
+    async (next = state, nextApplied?: AppliedSearch) => {
+      const seq = ++loadSeq.current;
       setLoading(true);
       setError('');
       try {
         const p = await backend.tablePage(connId, db, table, next);
+        if (seq !== loadSeq.current) return;
         setData({ ...p, custom: false });
         setState(next);
+        if (nextApplied) setApplied(nextApplied);
+        else if (next.filter !== state.filter) {
+          // The filter came from elsewhere (typed SQL, a link): the search box no longer describes it.
+          setApplied(null);
+          setSearch((s) => ({ ...s, text: '' }));
+        }
         useApp.getState().updateTab(tab.id, { tableState: next });
         setQuery(buildTableQuery(table, next));
         resetEdits();
         setDataKey(`${Date.now()}`);
       } catch (e) {
-        setError((e as Error).message);
+        if (seq === loadSeq.current) setError((e as Error).message);
       } finally {
-        setLoading(false);
+        if (seq === loadSeq.current) setLoading(false);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -113,10 +137,12 @@ export function TableView({ tab }: { tab: Tab }) {
     if (simple) return load(simple);
     const statements = splitSql(sql).map((s) => s.sql);
     if (!(await confirmRun(conn, statements))) return;
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError('');
     try {
       const res = await backend.query(connId, db, statements);
+      if (seq !== loadSeq.current) return;
       const err = res.find((r) => r.kind === 'error');
       if (err) throw new Error(err.error);
       const rows = [...res].reverse().find((r) => r.kind === 'rows');
@@ -129,10 +155,43 @@ export function TableView({ tab }: { tab: Tab }) {
         await load();
       }
     } catch (e) {
-      setError((e as Error).message);
+      if (seq === loadSeq.current) setError((e as Error).message);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
+  };
+
+  /* ----------------------------- search ----------------------------- */
+
+  // The table's own columns, also while a custom query result is shown.
+  const tableColumns = schema?.[table] ?? (data && !data.custom ? data.columns : []);
+  const baseFilter = applied && applied.filter === state.filter ? applied.base : state.filter;
+
+  const clearFilter = () => {
+    // First the search; a filter that did not come from the search box goes with the next click.
+    const filter = baseFilter !== state.filter ? baseFilter : '';
+    if (!guard()) return;
+    setSearch((s) => ({ ...s, text: '' }));
+    void load({ ...state, page: 0, filter }, { base: filter, filter });
+  };
+
+  const runSearch = (s = search, base = baseFilter) => {
+    if (!s.text.trim()) {
+      if (baseFilter !== state.filter || data?.custom) clearFilter();
+      return;
+    }
+    const cond = searchCondition(tableColumns, s);
+    if (!cond) return void toast.info('This table has no columns that can be searched');
+    if (!guard()) return;
+    const filter = andFilter(base, cond);
+    void load({ ...state, page: 0, filter }, { base, filter });
+  };
+
+  /** Changing the column or the match type repeats a search that is already typed. */
+  const changeSearch = (patch: Partial<TableSearch>) => {
+    const next = { ...search, ...patch };
+    setSearch(next);
+    if (next.text.trim()) runSearch(next);
   };
 
   const baseCount = data?.rows.length ?? 0;
@@ -220,9 +279,17 @@ export function TableView({ tab }: { tab: Tab }) {
         e.preventDefault();
         void openReview();
       }
+      // Ctrl+F searches the whole table; a custom query result keeps the grid's own search.
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && !data?.custom && useApp.getState().active === tab.id && !document.querySelector('[role="dialog"]')) {
+        e.preventDefault();
+        e.stopPropagation();
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    // Capture: the grid would otherwise open its search of the loaded page.
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   });
 
   /* ----------------------------- relations and values ----------------------------- */
@@ -282,7 +349,11 @@ export function TableView({ tab }: { tab: Tab }) {
     const c = data.columns[col];
     const v = value(row, col);
     const cond = v === null ? `${sqlName(c.name)} IS NULL` : `${sqlName(c.name)} = ${sqlLiteral(v, c)}`;
-    void load({ ...state, page: 0, filter: state.filter.trim() ? `(${state.filter.trim()}) AND ${cond}` : cond });
+    const base = andFilter(baseFilter, cond);
+    // Keep an active search on top, so it can still be cleared on its own.
+    const active = baseFilter !== state.filter;
+    const filter = active ? andFilter(state.filter, cond) : base;
+    void load({ ...state, page: 0, filter }, { base, filter });
   };
 
   const menuItems = (row: number, col: number): GridMenuItem[] => {
@@ -393,6 +464,59 @@ export function TableView({ tab }: { tab: Tab }) {
         </div>
       </div>
 
+      {/* Search bar */}
+      <form
+        className="flex shrink-0 items-center gap-2 border-b bg-muted/30 px-3 py-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          runSearch();
+        }}
+      >
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            ref={searchInput}
+            className="pl-8"
+            value={search.text}
+            onChange={(e) => setSearch((s) => ({ ...s, text: e.target.value }))}
+            placeholder={`Search in ${table}…`}
+            aria-label="Search text"
+            spellCheck={false}
+          />
+        </div>
+        <select className="h-8 max-w-44 rounded-md border bg-background px-2 text-[13px] outline-none focus-visible:border-ring" aria-label="Column to search" value={search.column} onChange={(e) => changeSearch({ column: e.target.value })}>
+          <option value="" className="bg-popover">
+            All columns
+          </option>
+          {searchableColumns(tableColumns).map((c) => (
+            <option key={c.name} value={c.name} className="bg-popover">
+              {c.name}
+            </option>
+          ))}
+        </select>
+        <select className="h-8 rounded-md border bg-background px-2 text-[13px] outline-none focus-visible:border-ring" aria-label="How to match" value={search.mode} onChange={(e) => changeSearch({ mode: e.target.value as SearchMode })}>
+          <option value="contains" className="bg-popover">
+            Contains
+          </option>
+          <option value="equals" className="bg-popover">
+            Equals
+          </option>
+          <option value="starts" className="bg-popover">
+            Starts with
+          </option>
+        </select>
+        <Tooltip content="Search the whole table" shortcut="Enter">
+          <Button type="submit" variant="outline" disabled={!tableColumns.length}>
+            <Search /> Search
+          </Button>
+        </Tooltip>
+        {(state.filter || data?.custom) && (
+          <Button type="button" variant="ghost" onClick={clearFilter}>
+            <X /> Clear
+          </Button>
+        )}
+      </form>
+
       {/* Query bar */}
       <div className="flex shrink-0 items-start gap-2 border-b bg-muted/30 px-3 py-2">
         <div className="min-h-8 flex-1 overflow-hidden rounded-md border bg-background shadow-xs focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/25 dark:bg-input/20">
@@ -442,6 +566,10 @@ export function TableView({ tab }: { tab: Tab }) {
                 void load({ ...state, sort, page: 0 });
               }}
             />
+          )}
+
+          {data && !data.custom && !data.total && state.filter && !inserted.length && !loading && (
+            <div className="pointer-events-none absolute inset-x-0 top-24 text-center text-muted-foreground">No rows match</div>
           )}
 
           {/* Floating save bar */}

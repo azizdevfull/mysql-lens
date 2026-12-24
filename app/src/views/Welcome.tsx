@@ -76,7 +76,7 @@ export function Welcome() {
             ['Ctrl Enter', 'Run statement'],
             ['Ctrl Space', 'Autocomplete'],
             ['Ctrl S', 'Save table changes'],
-            ['Ctrl F', 'Search in grid'],
+            ['Ctrl F', 'Search in table'],
           ].map(([k, d]) => (
             <div key={k} className="flex items-center justify-between border-b border-dashed pb-2">
               <span className="text-muted-foreground">{d}</span>
